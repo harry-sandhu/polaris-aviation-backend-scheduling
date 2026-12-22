@@ -1,5 +1,6 @@
 import json
 import os
+import random
 
 import pytest
 
@@ -232,3 +233,189 @@ def test_empty_timetable_is_complete():
     assert selected == []
     assert uncovered == []
     assert status == "COMPLETE"
+
+
+def test_empty_proposals_leaves_everything_uncovered():
+    """Legs exist but no duties are proposed for them: nothing can be flown."""
+    legs = {
+        "L1": Leg("L1", "A", "B", 0, 20),
+        "L2": Leg("L2", "B", "C", 35, 55),
+    }
+    selected, uncovered, status = best_plan(legs, {})
+    assert selected == []
+    assert sorted(uncovered) == ["L1", "L2"]
+    assert status == "PARTIAL"
+
+
+def test_no_updates_still_produces_a_single_base_snapshot():
+    data = {
+        "legs": [
+            {"id": "L1", "origin": "A", "destination": "B", "depart": 0, "arrive": 20},
+        ],
+        "proposals": {"P1": ["L1"]},
+        "updates": [],
+    }
+    result = run_all_snapshots(data)
+    assert [p["snapshot"] for p in result["plans"]] == ["base"]
+    assert result["plans"][0]["selected"] == ["P1"]
+    assert result["plans"][0]["status"] == "COMPLETE"
+
+
+def test_multiple_updates_accumulate_in_order():
+    """Each update applies on top of the previous one's changes, not the
+    original timetable, and a plan can be broken and later becomes usable
+    again by a later update.
+    """
+    data = {
+        "legs": [
+            {"id": "L1", "origin": "A", "destination": "B", "depart": 0, "arrive": 20},
+            {"id": "L2", "origin": "B", "destination": "C", "depart": 35, "arrive": 55},
+        ],
+        "proposals": {"D1": ["L1", "L2"]},
+        "updates": [
+            # Breaks the connection: gap drops from 15 to 4.
+            {"name": "shrink-gap", "leg": "L2", "depart": 24, "arrive": 55},
+            # Re-widens the gap: this applies on top of shrink-gap's L2,
+            # not on the original L2, so arrive must be restated too.
+            {"name": "widen-gap-again", "leg": "L2", "depart": 40, "arrive": 55},
+        ],
+    }
+    result = run_all_snapshots(data)
+    snapshots = {p["snapshot"]: p for p in result["plans"]}
+
+    assert snapshots["base"]["selected"] == ["D1"]
+    assert snapshots["base"]["status"] == "COMPLETE"
+
+    assert snapshots["shrink-gap"]["selected"] == []
+    assert sorted(snapshots["shrink-gap"]["uncovered"]) == ["L1", "L2"]
+    assert snapshots["shrink-gap"]["status"] == "PARTIAL"
+
+    assert snapshots["widen-gap-again"]["selected"] == ["D1"]
+    assert snapshots["widen-gap-again"]["status"] == "COMPLETE"
+
+
+def test_three_leg_duty_with_broken_middle_connection():
+    """A 3-leg duty where the first and last legs are each fine on their own,
+    but the middle connection breaks the chain.
+    """
+    legs = {
+        "L1": Leg("L1", "A", "B", 0, 20),
+        "L2": Leg("L2", "B", "C", 30, 50),  # gap from L1 is only 10: illegal
+        "L3": Leg("L3", "C", "D", 65, 85),
+    }
+    ok, _waiting, reason = duty_legality([legs["L1"], legs["L2"], legs["L3"]])
+    assert not ok
+    assert "10" in reason
+
+
+def test_single_leg_duty_over_90_minutes_is_illegal():
+    """The 90-minute cap applies even to a duty with just one leg."""
+    legs = [Leg("L1", "A", "B", 0, 95)]
+    ok, _waiting, reason = duty_legality(legs)
+    assert not ok
+    assert "95" in reason
+
+
+# ---------------------------------------------------------------------------
+# Fuzz test: generate many random instances and cross-check best_plan's
+# output against an independently written reference calculation (not a
+# re-run of the same code), plus validate every result.
+# ---------------------------------------------------------------------------
+
+def _reference_legal_duties(legs, proposals):
+    """Independent reimplementation of duty legality + waiting time, used
+    only to cross-check best_plan's result in the fuzz test below.
+    """
+    legal = {}
+    for duty_id, leg_ids in proposals.items():
+        sequence = [legs[lid] for lid in leg_ids]
+        waiting = 0
+        ok = True
+        for a, b in zip(sequence, sequence[1:]):
+            if a.destination != b.origin:
+                ok = False
+                break
+            gap = b.depart - a.arrive
+            if gap < 15:
+                ok = False
+                break
+            waiting += gap
+        if ok and sequence[-1].arrive - sequence[0].depart <= 90:
+            legal[duty_id] = (frozenset(leg_ids), waiting)
+    return legal
+
+
+def _reference_best_score(legs, proposals):
+    legal = _reference_legal_duties(legs, proposals)
+    duty_ids = list(legal.keys())
+
+    candidates = [frozenset()]
+    candidates += [frozenset([d]) for d in duty_ids]
+    for i in range(len(duty_ids)):
+        for j in range(i + 1, len(duty_ids)):
+            d1, d2 = duty_ids[i], duty_ids[j]
+            if legal[d1][0].isdisjoint(legal[d2][0]):
+                candidates.append(frozenset([d1, d2]))
+
+    best_score = None
+    for combo in candidates:
+        covered = frozenset().union(*[legal[d][0] for d in combo]) if combo else frozenset()
+        waiting = sum(legal[d][1] for d in combo)
+        score = (-len(covered), len(combo), waiting)
+        if best_score is None or score < best_score:
+            best_score = score
+    return best_score
+
+
+def _score_selection(selected, legs, proposals):
+    """Independently scores a chosen selection (does not reuse core.py)."""
+    covered = set()
+    waiting = 0
+    for duty_id in selected:
+        sequence = [legs[lid] for lid in proposals[duty_id]]
+        covered.update(leg.id for leg in sequence)
+        for a, b in zip(sequence, sequence[1:]):
+            waiting += b.depart - a.arrive
+    return (-len(covered), len(selected), waiting)
+
+
+def _random_instance(rng):
+    stations = list("ABCDE")
+    num_legs = rng.randint(1, 6)
+    legs = {}
+    for i in range(num_legs):
+        leg_id = f"L{i + 1}"
+        origin, destination = rng.sample(stations, 2)
+        depart = rng.randint(0, 200)
+        arrive = depart + rng.randint(1, 60)
+        legs[leg_id] = Leg(leg_id, origin, destination, depart, arrive)
+
+    leg_ids = list(legs.keys())
+    num_duties = rng.randint(0, 8)
+    proposals = {}
+    for i in range(num_duties):
+        duty_id = f"P{i + 1}"
+        k = rng.randint(1, min(3, len(leg_ids)))
+        proposals[duty_id] = rng.sample(leg_ids, k)
+    return legs, proposals
+
+
+@pytest.mark.parametrize("seed", range(1000))
+def test_fuzz_best_plan_is_valid_and_optimal(seed):
+    rng = random.Random(seed)
+    legs, proposals = _random_instance(rng)
+
+    selected, uncovered, status = best_plan(legs, proposals)
+
+    entry = {
+        "snapshot": "fuzz",
+        "selected": selected,
+        "uncovered": uncovered,
+        "status": status,
+    }
+    ok, errors = validate_plan(entry, legs, proposals, expected_snapshot="fuzz")
+    assert ok, (seed, legs, proposals, entry, errors)
+
+    our_score = _score_selection(selected, legs, proposals)
+    reference_score = _reference_best_score(legs, proposals)
+    assert our_score == reference_score, (seed, legs, proposals, selected)
