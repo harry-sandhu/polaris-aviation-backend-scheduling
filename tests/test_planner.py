@@ -379,19 +379,22 @@ def _score_selection(selected, legs, proposals):
     return (-len(covered), len(selected), waiting)
 
 
-def _random_instance(rng):
-    stations = list("ABCDE")
-    num_legs = rng.randint(1, 6)
+def _random_instance(rng, max_legs=10, max_duties=12):
+    """Generates instances up to the brief's own stated limits: at most 10
+    legs and 12 proposed duties.
+    """
+    stations = list("ABCDEFGH")
+    num_legs = rng.randint(1, max_legs)
     legs = {}
     for i in range(num_legs):
         leg_id = f"L{i + 1}"
         origin, destination = rng.sample(stations, 2)
-        depart = rng.randint(0, 200)
+        depart = rng.randint(0, 300)
         arrive = depart + rng.randint(1, 60)
         legs[leg_id] = Leg(leg_id, origin, destination, depart, arrive)
 
     leg_ids = list(legs.keys())
-    num_duties = rng.randint(0, 8)
+    num_duties = rng.randint(0, max_duties)
     proposals = {}
     for i in range(num_duties):
         duty_id = f"P{i + 1}"
@@ -419,3 +422,32 @@ def test_fuzz_best_plan_is_valid_and_optimal(seed):
     our_score = _score_selection(selected, legs, proposals)
     reference_score = _reference_best_score(legs, proposals)
     assert our_score == reference_score, (seed, legs, proposals, selected)
+
+
+def test_max_input_size_runs_fast_and_correctly():
+    """At the brief's stated limits (10 legs, 12 duties), best_plan should
+    still be effectively instant: with only 2 crews, the search space is at
+    most C(12,2)=66 pairs, regardless of how many legs or duties exist.
+    """
+    import time
+
+    rng = random.Random(2026)
+    start = time.time()
+    for _ in range(200):
+        legs, proposals = _random_instance(rng, max_legs=10, max_duties=12)
+        selected, uncovered, status = best_plan(legs, proposals)
+
+        entry = {
+            "snapshot": "max-size",
+            "selected": selected,
+            "uncovered": uncovered,
+            "status": status,
+        }
+        ok, errors = validate_plan(entry, legs, proposals, expected_snapshot="max-size")
+        assert ok, errors
+
+        reference_score = _reference_best_score(legs, proposals)
+        assert _score_selection(selected, legs, proposals) == reference_score
+    elapsed = time.time() - start
+
+    assert elapsed < 2.0, f"200 max-size instances took {elapsed:.2f}s, expected well under 2s"
