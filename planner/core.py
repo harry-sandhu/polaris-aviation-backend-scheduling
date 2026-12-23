@@ -81,6 +81,29 @@ def best_plan(legs: dict, proposals: dict):
     return sorted(best), uncovered, status
 
 
+def timetable_for_snapshot(data: dict, snapshot_name: str) -> dict:
+    """Reconstruct the {leg_id: Leg} timetable for a named snapshot.
+
+    "base" is the timetable before any updates. Any other name must match
+    one of data["updates"], and the result applies every update up to and
+    including it, in input order (updates accumulate).
+
+    Raises KeyError if snapshot_name is not "base" or a known update name.
+    """
+    from .models import legs_from_input
+
+    legs = legs_from_input(data)
+    if snapshot_name == "base":
+        return legs
+
+    for update in data.get("updates", []):
+        legs = apply_update(legs, update)
+        if update["name"] == snapshot_name:
+            return legs
+
+    raise KeyError(f"unknown snapshot {snapshot_name!r}")
+
+
 def run_all_snapshots(data: dict) -> dict:
     """Run the base plan plus one plan per update, in order.
 

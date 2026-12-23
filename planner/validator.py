@@ -69,3 +69,25 @@ def validate_plan(entry: dict, legs: dict, proposals: dict, expected_snapshot: s
         errors.append(f"status is {status!r}, expected {expected_status!r}")
 
     return (len(errors) == 0, errors)
+
+
+def validate_snapshot(entry: dict, data: dict):
+    """Validate a plan entry against the raw input file it claims to apply
+    to, resolving the right timetable from the entry's own "snapshot" label.
+
+    This is the fully standalone form of the validator: it needs only a
+    proposed plan and the original input (legs/proposals/updates) — no
+    caller-tracked timetable state — which is what "checks a proposed plan
+    against its current timetable" means taken literally.
+
+    Returns (ok: bool, errors: list[str]).
+    """
+    from .core import timetable_for_snapshot
+
+    snapshot_name = entry.get("snapshot")
+    known_snapshots = ["base"] + [u["name"] for u in data.get("updates", [])]
+    if snapshot_name not in known_snapshots:
+        return False, [f"unknown snapshot {snapshot_name!r}, expected one of {known_snapshots}"]
+
+    legs = timetable_for_snapshot(data, snapshot_name)
+    return validate_plan(entry, legs, data.get("proposals", {}), expected_snapshot=snapshot_name)

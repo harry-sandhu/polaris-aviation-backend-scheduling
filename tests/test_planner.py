@@ -4,9 +4,9 @@ import random
 
 import pytest
 
-from planner.core import best_plan, duty_legality, run_all_snapshots
+from planner.core import best_plan, duty_legality, run_all_snapshots, timetable_for_snapshot
 from planner.models import Leg, apply_update, duty_leg_sequence, legs_from_input
-from planner.validator import validate_plan
+from planner.validator import validate_plan, validate_snapshot
 
 EXAMPLE_INPUT_PATH = os.path.join(
     os.path.dirname(__file__), "..", "brief", "Example input.json"
@@ -121,6 +121,35 @@ def test_fewer_crews_breaks_ties_before_waiting_time():
 
 
 # ---------------------------------------------------------------------------
+# The exact example written up in DECISIONS.md (b): L2's depart moves from
+# 36 to 26, dropping the connection gap from 16 to 6 and breaking D1.
+# ---------------------------------------------------------------------------
+
+def test_decisions_b_example_flip():
+    proposals = {
+        "D1": ["L1", "L2"],
+        "D2": ["L1"],
+        "D3": ["L2"],
+    }
+
+    before_legs = {
+        "L1": Leg("L1", "A", "B", 0, 20),
+        "L2": Leg("L2", "B", "C", 36, 48),
+    }
+    selected, uncovered, status = best_plan(before_legs, proposals)
+    assert selected == ["D1"]
+    assert uncovered == []
+    assert status == "COMPLETE"
+
+    after_legs = dict(before_legs)
+    after_legs["L2"] = Leg("L2", "B", "C", 26, 48)
+    selected, uncovered, status = best_plan(after_legs, proposals)
+    assert set(selected) == {"D2", "D3"}
+    assert uncovered == []
+    assert status == "COMPLETE"
+
+
+# ---------------------------------------------------------------------------
 # The brief's own worked example: delaying L3 makes P1 illegal and the plan
 # changes (this also covers "a plan that becomes invalid after an update").
 # ---------------------------------------------------------------------------
@@ -226,6 +255,62 @@ def test_validator_rejects_too_many_crews():
     ok, errors = validate_plan(entry, legs, proposals, expected_snapshot="base")
     assert not ok
     assert any("crews available" in e for e in errors)
+
+
+def test_validate_snapshot_resolves_timetable_from_raw_input():
+    """The standalone validator should need only a plan entry and the raw
+    input file, with no caller-tracked timetable state.
+    """
+    data = load_example()
+
+    base_entry = {
+        "snapshot": "base",
+        "selected": ["P1", "P4"],
+        "uncovered": [],
+        "status": "COMPLETE",
+    }
+    ok, errors = validate_snapshot(base_entry, data)
+    assert ok, errors
+
+    delayed_entry = {
+        "snapshot": "delay-L3",
+        "selected": ["P2", "P4"],
+        "uncovered": ["L3"],
+        "status": "PARTIAL",
+    }
+    ok, errors = validate_snapshot(delayed_entry, data)
+    assert ok, errors
+
+    # P1 is only legal against the base timetable, not after delay-L3.
+    wrong_entry = {
+        "snapshot": "delay-L3",
+        "selected": ["P1", "P4"],
+        "uncovered": [],
+        "status": "COMPLETE",
+    }
+    ok, errors = validate_snapshot(wrong_entry, data)
+    assert not ok
+    assert any("P1" in e for e in errors)
+
+
+def test_validate_snapshot_rejects_unknown_snapshot_label():
+    data = load_example()
+    entry = {
+        "snapshot": "not-a-real-update",
+        "selected": [],
+        "uncovered": [l["id"] for l in data["legs"]],
+        "status": "PARTIAL",
+    }
+    ok, errors = validate_snapshot(entry, data)
+    assert not ok
+    assert any("unknown snapshot" in e for e in errors)
+
+
+def test_timetable_for_snapshot_matches_manual_apply_update():
+    data = load_example()
+    legs = legs_from_input(data)
+    legs = apply_update(legs, data["updates"][0])
+    assert timetable_for_snapshot(data, "delay-L3") == legs
 
 
 def test_empty_timetable_is_complete():
